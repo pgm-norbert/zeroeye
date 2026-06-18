@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,10 +16,52 @@ import (
 	"go.uber.org/zap"
 )
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin:     func(r *http.Request) bool { return true },
+// allowedOrigins returns the set of origins permitted to open WebSocket
+// connections, read from the comma-separated WS_ALLOWED_ORIGINS env var.
+// When the var is empty or unset the default allows localhost origins
+// used during development.
+func allowedOrigins() map[string]bool {
+	raw := os.Getenv("WS_ALLOWED_ORIGINS")
+	if raw == "" {
+		// safe local-development defaults
+		return map[string]bool{
+			"http://localhost":       true,
+			"http://localhost:3000":  true,
+			"http://localhost:5173":  true,
+			"http://127.0.0.1":      true,
+			"http://127.0.0.1:3000": true,
+			"http://127.0.0.1:5173": true,
+		}
+	}
+	allowed := make(map[string]bool)
+	for _, o := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(o)
+		if trimmed != "" {
+			allowed[trimmed] = true
+		}
+	}
+	return allowed
+}
+
+// checkOrigin is the per-request origin validator used by the upgrader.
+func checkOrigin(r *http.Request) bool {
+	origins := allowedOrigins()
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Browsers MUST send Origin on cross-origin WebSocket requests
+		// (RFC 6455 §4.1). An empty Origin from a browser client is
+		// treated as a rejection to avoid bypasses.
+		return false
+	}
+	return origins[origin]
+}
+
+func newUpgrader() websocket.Upgrader {
+	return websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     checkOrigin,
+	}
 }
 
 type Client struct {
@@ -129,7 +173,8 @@ func (s *Server) Stop() {
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
+	u := newUpgrader()
+	conn, err := u.Upgrade(w, r, nil)
 	if err != nil {
 		s.logger.Error("websocket upgrade failed", zap.Error(err))
 		return
